@@ -97,6 +97,9 @@ export async function qqAdmin(env: Env, req: Request, path: string) {
   if (req.method !== "POST" || req.headers.get("Origin") !== new URL(req.url).origin || req.headers.get("X-Checkin-UI") !== "qq") return fail("请从推送管理页操作",403);
   if (!bot) return fail("请先设置 Cloudflare 加密变量 QQ_BOT");
   const owner = await kv.get(bot.prefix+"owner");
+  if (path === "/api/qq/connect") {
+    try { return await gateway(env,bot,owner); } catch (e) { return fail(explain(e),502); }
+  }
   if (path === "/api/qq/pair") {
     if (owner) return fail("已绑定，不能覆盖现有接收人");
     try { await token(bot); } catch (e) {
@@ -119,12 +122,13 @@ export async function qqAdmin(env: Env, req: Request, path: string) {
   return fail("请先完成本人私聊绑定");
 }
 
-async function handleMessage(env: Env, bot: Bot, d: any) {
+async function handleMessage(env: Env, bot: Bot, d: any, session?: {code:string; owner:string|null}) {
   const to = d?.author?.user_openid || d?.author?.id;
   if (typeof to !== "string" || !/^[A-Za-z0-9_-]{4,128}$/.test(to) || !d.id || typeof d.id !== "string") return;
   const text = String(d.content || "").trim().replace(/^\//,"");
   const kv = env.MIYO_KV;
   const owner = await kv.get(bot.prefix+"owner");
+  if (session && (session.owner !== owner || (!owner && !session.code))) return;
   if (owner && owner !== to) return;
   const bind = text.match(/^绑定\s*([a-f0-9]{16})$/i);
   if (!owner && !bind) return;
@@ -132,15 +136,16 @@ async function handleMessage(env: Env, bot: Bot, d: any) {
   const eventKey = bot.prefix+"seen:"+hex(await crypto.subtle.digest("SHA-256",enc.encode(d.id)));
   if (await kv.get(eventKey)) return;
   if (!owner && bind) {
-    const pending = await kv.get<{code:string;until:number}>(bot.prefix+"pair","json");
+    const pending = session ? { code:session.code, until:Infinity } : await kv.get<{code:string;until:number}>(bot.prefix+"pair","json");
     if (!pending || pending.until <= Date.now() || pending.code !== bind[1]!.toLowerCase()) return;
     await kv.put(bot.prefix+"owner",to);
     await kv.delete(bot.prefix+"pair");
   } else if (bind) return;
   await kv.put(eventKey,"1",{expirationTtl:600});
-  const content = bind ? "已绑定本人私聊。发送「查询」可查看最近一次签到结果。" :
+  const content = bind && session ? "已绑定本人私聊。每日签到由云端自动执行，推送以 QQ 许可为准。" : bind ? "已绑定本人私聊。发送「查询」可查看最近一次签到结果。" :
     text === "帮助" ? "发送「查询」查看最近一次签到结果。每日签到由云端自动执行。" : report(await loadLastRun(env));
-  await deliver(env,bot,to,content,"reply",d.id);
+  const replyError = await deliver(env,bot,to,content,"reply",d.id);
+  return { bound:!!bind, replyError };
 }
 
 // QQ webhook handshake and event verification, using standard Web Crypto Ed25519.
@@ -177,4 +182,92 @@ export async function qqHook(env: Env, req: Request, ctx: ExecutionContext) {
     ctx.waitUntil(handleMessage(env,bot,event.d).catch(() => console.warn("QQ private message processing failed")));
   }
   return reply({ op:12, d:0 });
+}
+
+// This short-lived connection is scoped to a logged-in dashboard request.
+// Pairing codes live only in this request. No access token goes to the browser.
+async function gateway(env: Env, bot: Bot, owner: string | null) {
+  const auth = "QQBot " + await token(bot);
+  const r = await fetch(api + "/gateway", {
+    headers: { Authorization: auth, "X-Union-Appid": bot.appId },
+    redirect: "manual", signal: AbortSignal.timeout(10000)
+  });
+  const info = await r.json<{url?:string,code?:number}>().catch(() => null);
+  if (!r.ok || !info?.url) throw new QqError("QQ 网关请求失败，HTTP " + r.status +
+    (typeof info?.code === "number" ? "，错误码 " + info.code : ""));
+  const dest = new URL(info.url);
+  if (dest.protocol !== "wss:" || !["api.sgroup.qq.com","api.bot.qq.com"].includes(dest.hostname)
+    || dest.port || dest.username || dest.password) throw new QqError("无法确认 QQ 网关地址");
+  dest.protocol = "https:";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(),12000);
+  const upgrade = await fetch(dest.href, { headers: { Upgrade: "websocket" },
+    redirect: "manual", signal: controller.signal }).finally(() => clearTimeout(timeout));
+  const ws = upgrade.webSocket;
+  if (!ws) throw new QqError("QQ 连接未建立，HTTP " + upgrade.status);
+  const code = owner ? "" : hex(crypto.getRandomValues(new Uint8Array(8)).buffer);
+  let cancel = () => {};
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      let done = false, ready = false, busy = false, hello = false, seq: number|null = null;
+      let beat: ReturnType<typeof setInterval> | undefined;
+      let end = setTimeout(() => finish("QQ 登录超时，请重试"), 15000);
+      const emit = (data: object) => c.enqueue(enc.encode(JSON.stringify(data)+"\n"));
+      function finish(error = "", cancelled = false) {
+        if (done) return;
+        done = true;
+        clearTimeout(end);
+        clearInterval(beat);
+        try { ws!.close(1000,"done"); } catch {}
+        if (!cancelled) {
+          if (error) emit({error});
+          c.close();
+        }
+      }
+      cancel = () => finish("",true);
+      ws.addEventListener("close", e => finish("QQ 连接关闭，状态码 " + e.code));
+      ws.addEventListener("error", () => finish("QQ 连接中断，请重新连接"));
+      ws.addEventListener("message", async e => {
+        if (done || typeof e.data !== "string" || e.data.length > 131072) return;
+        try {
+          const p = JSON.parse(e.data);
+          if (typeof p.s === "number") seq = p.s;
+          if (p.op === 10 && !hello) {
+            hello = true;
+            ws.send(JSON.stringify({op:2,d:{token:auth,intents:1<<25,shard:[0,1],
+              properties:{$os:"linux",$browser:"checkin",$device:"checkin"}}}));
+            const interval = Math.min(40000,Math.max(5000, Number(p.d?.heartbeat_interval)||30000));
+            beat = setInterval(() => {
+              if (done) return;
+              try { ws.send(JSON.stringify({op:1,d:seq})); emit({ping:true}); }
+              catch { finish("QQ 连接中断，请重试"); }
+            }, interval);
+          } else if (p.op === 7 || p.op === 9) {
+            finish("QQ 未接受当前连接，请检查机器人接入方式和单聊权限");
+          } else if (p.op === 0 && p.t === "READY" && hello && !ready) {
+            ready = true;
+            clearTimeout(end);
+            end = setTimeout(() => finish("本次连接已结束，需要时请重新连接"),300000);
+            emit({ready:true,code});
+          } else if (p.op === 0 && p.t === "C2C_MESSAGE_CREATE" && ready && !busy) {
+            const from = p.d?.author?.user_openid || p.d?.author?.id;
+            const msg = String(p.d?.content || "").trim().replace(/^\//,"");
+            if (owner ? from !== owner : msg.match(/^绑定\s*([a-f0-9]{16})$/i)?.[1]?.toLowerCase() !== code) return;
+            busy = true;
+            try {
+              const result = await handleMessage(env,bot,p.d,{code,owner});
+              if (done || !result) return;
+              emit(result);
+              if (result.bound) finish();
+            } finally { busy = false; }
+          }
+        } catch { finish("未能处理 QQ 消息，请刷新绑定状态"); }
+      });
+      ws.accept();
+      emit({connecting:true});
+    },
+    cancel() { cancel(); }
+  });
+  return new Response(stream,{headers:{"Content-Type":"application/x-ndjson; charset=utf-8",
+    "Cache-Control":"no-store, no-transform","X-Content-Type-Options":"nosniff"}});
 }
