@@ -1,4 +1,4 @@
-// QQ Open Platform HTTP callback. Keep the single QQ_BOT secret (AppID:AppSecret)
+// QQ Open Platform HTTP callback. Keep QQ_BOT (AppID:AppSecret) and any QQ_APP_ID override
 // in the Worker runtime, never in the repository, dashboard HTML, or KV.
 import { loadLastRun, type RunSummary } from "./store";
 
@@ -11,7 +11,10 @@ function settings(env: Env) {
   const value = (env as Env & { QQ_BOT?: string }).QQ_BOT?.trim();
   const parts = value?.match(/^(\d{5,20})\s*[:：]\s*([^\s:：]{12,160})$/);
   if (!parts) return null;
-  return { appId: parts[1]!, clientSecret: parts[2]!, prefix: "qq:" + parts[1] + ":" };
+  // Allow an administrator to correct just the public ID without re-entering the secret.
+  const appId = (env as Env & { QQ_APP_ID?: string }).QQ_APP_ID?.trim() || parts[1]!;
+  if (!/^\d{5,20}$/.test(appId)) return null;
+  return { appId, clientSecret: parts[2]!, prefix: "qq:" + appId + ":" };
 }
 type Bot = NonNullable<ReturnType<typeof settings>>;
 
@@ -21,8 +24,9 @@ async function call(path: string, body: object, headers: Record<string,string> =
     headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body)
   });
   const data = await r.json<Record<string,unknown>>().catch(() => ({} as Record<string,unknown>));
-  if (!r.ok || (data.code != null && Number(data.code) !== 0)) {
-    const code = Number(data.code);
+  const rawCode = data.code ?? data.err_code;
+  if (!r.ok || (rawCode != null && Number(rawCode) !== 0)) {
+    const code = Number(rawCode);
     throw new QqError("QQ 接口 HTTP " + r.status + (Number.isInteger(code) ? "，错误码 " + code : ""));
   }
   return data;
@@ -95,7 +99,10 @@ export async function qqAdmin(env: Env, req: Request, path: string) {
   const owner = await kv.get(bot.prefix+"owner");
   if (path === "/api/qq/pair") {
     if (owner) return fail("已绑定，不能覆盖现有接收人");
-    try { await token(bot); } catch (e) { return fail(explain(e),502); }
+    try { await token(bot); } catch (e) {
+      // Authenticated dashboard only. Never include raw API responses or the bot secret.
+      return fail("QQ 鉴权未通过（AppID " + bot.appId + "）。" + explain(e), 502);
+    }
     const code = hex(crypto.getRandomValues(new Uint8Array(8)).buffer);
     await kv.put(bot.prefix+"pair",JSON.stringify({ code, until: Date.now()+300000 }),{expirationTtl:300});
     return reply({ code });
