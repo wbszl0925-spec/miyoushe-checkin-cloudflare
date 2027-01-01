@@ -19,7 +19,7 @@
       "binding": "MIYO_KV",
       // 占位符：一键部署（Deploy to Cloudflare）会自动创建 KV 并回填 id；
       // 手动部署请先运行 `wrangler kv namespace create MIYO_KV` 再填入返回的 id。
-      "id": "******"
+      "id": "1fa482b3e3764f5c879581cf3b5373f0"
     }
   ],
   "triggers": {
