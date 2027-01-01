@@ -1,3 +1,4 @@
+import { dailyQq } from "./qq";
 import { resultsMessage, runUsers, type Result } from "./miyoushe";
 import { notify, type NotifyEvent } from "./notify";
 import { activeUsers, appendHistory, saveLastRun, DEFAULT_TIMEZONE, type AppConfig, type RunSummary } from "./store";
@@ -8,6 +9,18 @@ export async function executeCheckin(
   config: AppConfig,
   triggeredBy: "cron" | "manual",
 ): Promise<{ summary: RunSummary; notifyErrors: string[] }> {
+  let result;
+  try {
+    result = await runAndRecord(env, config, triggeredBy);
+  } catch (e) {
+    if (triggeredBy === "cron") await dailyQq(env);
+    throw e;
+  }
+  if (triggeredBy === "cron") await dailyQq(env, result.summary);
+  return result;
+}
+
+async function runAndRecord(env: Env, config: AppConfig, triggeredBy: "cron" | "manual") {
   const users = activeUsers(config);
   const results: Result[] = users.length
     ? await runUsers(users, {

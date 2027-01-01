@@ -16,6 +16,7 @@ import {
   popPending,
   recordLoginFailure,
 } from "./auth";
+import { qqHook, qqAdmin } from "./qq";
 import { executeCheckin } from "./checkin";
 import {
   DEFAULT_PBKDF2_ITERATIONS,
@@ -362,6 +363,9 @@ async function handleApi(env: Env, request: Request): Promise<Response> {
   if (!username) return json({ ok: false, message: "未登录或会话已过期" }, 401);
 
   try {
+    if (path.startsWith("/api/qq/")) {
+      return await qqAdmin(env, request, path).catch(() => fail("QQ 配置暂时不可用", 503));
+    }
     if (path.startsWith("/api/mys-qr/")) {
       try { return await qrLink(env, request, path.slice("/api/mys-qr/".length)); }
       catch (e) {
@@ -615,6 +619,9 @@ export default {
     // Static assets (the admin UI) are served by the assets binding, so only /api/* reaches the Worker.
     if (!url.pathname.startsWith("/api/")) return fail("Not found", 404);
     try {
+      if (url.pathname === "/api/qq/webhook") {
+        return await qqHook(env, request, ctx).catch(() => fail("QQ callback error", 500));
+      }
       return await handleApi(env, request);
     } catch (error) {
       console.error("unhandled error", error);
