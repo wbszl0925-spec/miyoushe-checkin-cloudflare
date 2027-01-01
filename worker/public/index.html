@@ -128,25 +128,27 @@
   <div id="tab-push" class="tab-content">
     <section>
       <h2>QQ 机器人 · 本人私聊</h2>
-      <p>每日签到结束后，按游戏汇报成功、已签及异常数量。私聊发送「查询」查看最近一次结果。</p>
+      <p>每日签到后尝试私聊汇报结果。绑定后可关闭网页，自动签到不受影响。</p>
       <div id="qqState" role="status" class="status info">正在读取绑定状态…</div>
       <div id="qqLast" style="white-space:pre-line;margin:10px 0"></div>
       <details id="qqGuide">
-        <summary style="cursor:pointer;color:var(--primary)">连接步骤与回调地址</summary>
+        <summary style="cursor:pointer;color:var(--primary)">其他设置与 Webhook 备用方式</summary>
         <ol style="padding-left:20px">
           <li>在 Cloudflare 生产环境添加 Secret，名称为 <code>QQ_BOT</code>，值用英文冒号连接 AppID 和 AppSecret。请勿把密钥发给机器人。</li>
-          <li>在 QQ 开放平台选择 HTTP 回调，订阅单聊消息，填入下方地址。</li>
-          <li>生成配对码，用本人 QQ 私聊机器人发送完整绑定指令，再刷新状态。请勿转发配对码。</li>
+          <li>默认使用 WebSocket，点击「连接 QQ 并配对」即可。需要全天接收「查询」时，可改用 Webhook，订阅单聊消息并保存下方回调地址。</li>
+          <li>已启用 Webhook 时，选择「生成配对码」，私聊发送完整指令后刷新状态。</li>
         </ol>
+        <button hidden id="qqPair" onclick="qqAction('pair')">生成配对码</button>
         <input readonly id="qqUrl" aria-label="QQ 回调地址" onclick="this.select()">
       </details>
       <div class="row">
+        <button id="qqConnect" hidden onclick="qqConnect()">连接 QQ 并配对</button>
         <button class="secondary" onclick="qqAction('status')">刷新绑定状态</button>
-        <button hidden id="qqPair" onclick="qqAction('pair')">生成配对码</button>
         <button hidden id="qqTest" onclick="qqAction('test')">测试主动推送</button>
         <button hidden id="qqUnlink" class="secondary" onclick="qqAction('unlink')">解除绑定</button>
       </div>
       <div id="qqActionState" role="status" style="display:none;overflow-wrap:anywhere"></div>
+      <input hidden readonly id="qqCommand" aria-label="私聊绑定指令" onclick="this.select()" style="font: bold 18px monospace;margin-top:10px">
       <p class="muted">仅接收本人私聊，忽略群消息。QQ 主动推送受平台权限与额度限制，推送失败不影响签到。</p>
     </section>
     <section>
@@ -442,7 +444,64 @@ async function loadHistory() {
 
 // ── 通知渠道 ──────────────────────────────────────────────────────────────────
 
+let qqLink;
+async function qqConnect() {
+  if (qqLink) { qqLink.abort(); return; }
+  const abort = qqLink = new AbortController();
+  const note = $('qqActionState'), btn = $('qqConnect');
+  const cmd = $('qqCommand');
+  const others = [...btn.closest('section').querySelectorAll('button')].filter(b => b !== btn);
+  others.forEach(b => b.disabled = true);
+  btn.textContent = '断开连接';
+  status(note, '正在连接 QQ…');
+  let result;
+  try {
+    const r = await fetch('/api/qq/connect', {method:'POST',headers:{'X-Checkin-UI':'qq'},signal:abort.signal});
+    if (!r.ok) throw Error((await r.json()).message || '连接失败');
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    while (true) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      const lines = (buf + value).split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.error) throw Error(event.error);
+        if (event.ready) {
+          status(note, event.code ? 'QQ 已连接。保持本页打开，5 分钟内用本人 QQ 私聊机器人，发送下方完整指令。勿转发。' :
+            '已连接，5 分钟内可私聊发送「查询」。', 'good');
+          if (event.code) {
+            cmd.value = '绑定 ' + event.code;
+            cmd.hidden = false;
+          }
+        } else if (event.bound) {
+          result = event;
+        } else if ('replyError' in event) {
+          status(note, event.replyError || '已回复本人私聊，连接仍有效。',event.replyError ? 'bad' : 'good');
+        }
+      }
+    }
+    if (!result) throw Error('连接已结束，请重新连接');
+  } catch(e) {
+    status(note, abort.signal.aborted ? '连接已断开' : e.message, abort.signal.aborted ? 'info' : 'bad');
+  } finally {
+    abort.abort();
+    qqLink = null;
+    cmd.value = '';
+    cmd.hidden = true;
+    others.forEach(b => b.disabled = false);
+    btn.textContent = $('qqTest').hidden ? '连接 QQ 并配对' : '临时连接私聊';
+  }
+  if (result) {
+    await qqAction('status');
+    status(note, result.replyError ? '已绑定，私聊回执未送达。' + result.replyError : '已绑定本人 QQ，私聊回复已获受理。请单独测试主动推送。', result.replyError ? 'info' : 'good');
+  }
+}
+
 async function qqAction(action) {
+  if (qqLink) return;
   if (action === 'unlink' && !confirm('解除本人 QQ 绑定并停止 QQ 推送？自动签到将继续。')) return;
   const note = $('qqActionState');
   const code = $('qqState');
@@ -460,8 +519,10 @@ async function qqAction(action) {
       status(note, action === 'test' ? 'QQ 已受理测试推送，请在手机上确认收到。' : '已解除绑定。', 'good');
     }
     const s = await api('/api/qq/status');
-    status(code, !s.configured ? '等待配置 Cloudflare 加密变量 QQ_BOT' : s.bound ? '已绑定 · 每日签到后汇报' : '已配置机器人参数 · 等待本人配对', s.bound ? 'good' : 'info');
-    $('qqGuide').open = !s.bound;
+    status(code, !s.configured ? '等待配置 Cloudflare 加密变量 QQ_BOT' : s.bound ? '已绑定 · 每日签到后尝试推送' : '已配置机器人参数 · 等待本人配对', s.bound ? 'good' : 'info');
+    $('qqGuide').open = !s.configured;
+    $('qqConnect').hidden = !s.configured;
+    $('qqConnect').textContent = s.bound ? '临时连接私聊' : '连接 QQ 并配对';
     $('qqPair').hidden = !s.configured || s.bound;
     $('qqTest').hidden = $('qqUnlink').hidden = !s.bound;
     $('qqLast').textContent = s.bound ? [s.push, s.response].filter(Boolean).map(item =>
