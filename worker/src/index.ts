@@ -254,7 +254,10 @@ async function qrLink(env: Env, request: Request, action: string): Promise<Respo
   const input = await readJson(request);
   const sid = getCookie(request, SESSION_COOKIE);
   if (!sid) return fail("请重新登录", 401);
-  const prefix = "mys-qr:" + await hashToken(sid) + ":";
+  // hashToken() is for recovery codes and generates a new random salt on each call.
+  // This short-lived KV namespace must be stable across requests from the same session.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("mys-qr:" + sid));
+  const prefix = "mys-qr:" + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("") + ":";
   const kv = env.MIYO_KV;
   const expired = () => fail("二维码或绑定已过期，请重新扫码", 410);
   const rejected = (code: number) => code === -3501 ? expired() : code === -3505 ? fail("已在手机上取消登录") :
