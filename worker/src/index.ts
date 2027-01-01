@@ -223,6 +223,8 @@ interface QrAttempt {
   roles?: Record<string, string[]>;
 }
 
+class LinkError extends Error {}
+
 async function passportQr(device: string, ticket?: string) {
   const action = ticket ? "queryQRLoginStatus" : "createQRLogin";
   const result = await fetch("https://passport-api.miyoushe.com/account/ma-cn-passport/web/" + action, {
@@ -233,9 +235,9 @@ async function passportQr(device: string, ticket?: string) {
       "x-rpc-client_type": "4",
     },
     body: JSON.stringify(ticket ? { ticket } : {}),
-  });
-  if (!result.ok) throw new Error("passport unavailable");
-  const payload = await result.json<{ retcode: number; data?: { url?: string; ticket?: string; status?: string } }>();
+  }).catch(() => { throw new LinkError("无法连接米游社登录服务，请稍后再试"); });
+  if (!result.ok) throw new LinkError("米游社登录服务返回 HTTP " + result.status);
+  const payload = await result.json<{ retcode: number; data?: { url?: string; ticket?: string; status?: string } }>().catch(() => { throw new LinkError("米游社返回格式异常，请稍后再试"); });
   return { result, code: payload.retcode, data: payload.data };
 }
 
@@ -257,7 +259,8 @@ async function qrLink(env: Env, request: Request, action: string): Promise<Respo
     const device = crypto.randomUUID();
     const { code, data } = await passportQr(device);
     if (code !== 0 || !data?.url || !data.ticket) return rejected(code);
-    const url = new URL(data.url);
+    let url: URL;
+    try { url = new URL(data.url); } catch { return fail("无法识别米游社登录地址"); }
     if (!["https://user.mihoyo.com", "https://user.miyoushe.com", "https://account.mihoyo.com"].includes(url.origin) || url.username || url.password) return fail("无法验证米游社登录地址");
     const svg = makeQrSvg(data.url);
     if (!svg) return fail("生成二维码失败");
@@ -266,7 +269,7 @@ async function qrLink(env: Env, request: Request, action: string): Promise<Respo
     if (until <= Date.now()) return expired();
     const id = crypto.randomUUID();
     const attempt: QrAttempt = { device, ticket: data.ticket, until, target };
-    await kv.put(prefix + id, JSON.stringify(attempt), { expirationTtl: 185 });
+    await kv.put(prefix + id, JSON.stringify(attempt), { expirationTtl: 185 }).catch(() => { throw new LinkError("无法暂存二维码，请检查 KV 写入额度"); });
     return json({ ok: true, id, svg, ttl: until - Date.now() });
   }
   if (typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id)) return expired();
@@ -352,7 +355,10 @@ async function handleApi(env: Env, request: Request): Promise<Response> {
   try {
     if (path.startsWith("/api/mys-qr/")) {
       try { return await qrLink(env, request, path.slice("/api/mys-qr/".length)); }
-      catch { return fail("扫码服务暂不可用，请稍后重试或改用手动填写", 502); }
+      catch (e) {
+        if (e instanceof LinkError) return fail(e.message, 502);
+        return fail("暂时无法处理扫码会话，请刷新页面后重试", 503);
+      }
     }
     if (path === "/api/config" && method === "GET") {
       const config = await loadConfig(env);
