@@ -210,6 +210,123 @@ async function handleSetup(env: Env, request: Request): Promise<Response> {
   return json({ ok: true, username }, 200, { "Set-Cookie": sessionCookie(request, token, 12 * 3600) });
 }
 
+
+// Private, same-session account linking for the CN check-in dashboard.
+// Never accept a passport ticket or a destination URL from the browser.
+interface QrAttempt {
+  device: string;
+  ticket: string;
+  until: number;
+  target: string;
+  cookie?: string;
+  account?: string;
+  roles?: Record<string, string[]>;
+}
+
+async function passportQr(device: string, ticket?: string) {
+  const action = ticket ? "queryQRLoginStatus" : "createQRLogin";
+  const result = await fetch("https://passport-api.miyoushe.com/account/ma-cn-passport/web/" + action, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+    headers: {
+      "Content-Type": "application/json", Accept: "application/json",
+      "x-rpc-app_id": "bll8iq97cem8", "x-rpc-device_id": device,
+      "x-rpc-client_type": "4",
+    },
+    body: JSON.stringify(ticket ? { ticket } : {}),
+  });
+  if (!result.ok) throw new Error("passport unavailable");
+  const payload = await result.json<{ retcode: number; data?: { url?: string; ticket?: string; status?: string } }>();
+  return { result, code: payload.retcode, data: payload.data };
+}
+
+async function qrLink(env: Env, request: Request, action: string): Promise<Response> {
+  if (request.method !== "POST" || request.headers.get("Origin") !== new URL(request.url).origin ||
+      request.headers.get("Content-Type")?.split(";")[0] !== "application/json" ||
+      request.headers.get("X-Checkin-UI") !== "account-link") return fail("请从本站用户管理页操作", 403);
+  const input = await readJson(request);
+  const sid = getCookie(request, SESSION_COOKIE);
+  if (!sid) return fail("请重新登录", 401);
+  const prefix = "mys-qr:" + await hashToken(sid) + ":";
+  const kv = env.MIYO_KV;
+  const expired = () => fail("二维码或绑定已过期，请重新扫码", 410);
+  const rejected = (code: number) => code === -3501 ? expired() : code === -3505 ? fail("已在手机上取消登录") :
+    fail("米游社未完成授权，请稍后重试或使用手动方式" + (Number.isInteger(code) ? "（" + code + "）" : ""), 502);
+  if (action === "start") {
+    const target = String(input.target || "");
+    if (target && !findUser(await loadConfig(env), target)) return fail("待更新的用户不存在");
+    const device = crypto.randomUUID();
+    const { code, data } = await passportQr(device);
+    if (code !== 0 || !data?.url || !data.ticket) return rejected(code);
+    const url = new URL(data.url);
+    if (!["https://user.mihoyo.com", "https://user.miyoushe.com", "https://account.mihoyo.com"].includes(url.origin) || url.username || url.password) return fail("无法验证米游社登录地址");
+    const svg = makeQrSvg(data.url);
+    if (!svg) return fail("生成二维码失败");
+    const end = Number(url.searchParams.get("expire")) * 1000;
+    const until = Math.min(Date.now() + 180000, end > 0 ? end : Infinity);
+    if (until <= Date.now()) return expired();
+    const id = crypto.randomUUID();
+    const attempt: QrAttempt = { device, ticket: data.ticket, until, target };
+    await kv.put(prefix + id, JSON.stringify(attempt), { expirationTtl: 185 });
+    return json({ ok: true, id, svg, ttl: until - Date.now() });
+  }
+  if (typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id)) return expired();
+  const key = prefix + input.id;
+  if (action === "cancel") {
+    await kv.delete(key);
+    return json({ ok: true });
+  }
+  const state = await kv.get<QrAttempt>(key, "json");
+  if (!state || Date.now() >= state.until) return expired();
+  if (action === "poll") {
+    if (!state.cookie) {
+      const { result, code, data } = await passportQr(state.device, state.ticket);
+      if (code !== 0) return rejected(code);
+      if (data?.status === "Created" || data?.status === "Scanned") return json({ ok: true, status: data.status });
+      if (data?.status !== "Confirmed") return fail("登录未确认，请重新扫码");
+      // Keep only the first-party account fields used by the existing CN client.
+      const fields = new Map<string, string>();
+      for (const line of result.headers.getAll("Set-Cookie")) {
+        const pair = line.split(";", 1)[0] || "";
+        const pos = pair.indexOf("=");
+        const name = pair.slice(0, pos).trim();
+        const value = pair.slice(pos + 1).trim();
+        if (pos > 0 && /^(account_id|account_mid|cookie_token|ltoken|ltuid|ltmid)(_v2)?$/.test(name) && value && value !== "deleted") fields.set(name, value);
+      }
+      const uid = fields.get("account_id_v2") || fields.get("account_id") || fields.get("ltuid_v2") || fields.get("ltuid");
+      if (!uid || !/^\d+$/.test(uid) || !["cookie_token_v2", "cookie_token", "ltoken_v2", "ltoken"].some(k => fields.has(k))) return fail("米游社未返回可用的登录状态，请重新授权或手动填写");
+      const cookie = Array.from(fields, ([k, v]) => k + "=" + v).join("; ");
+      const client = new MiyousheClient(cookie, 8, "cn");
+      const roles: Record<string, string[]> = {};
+      let invalid = false;
+      await Promise.all(Object.entries(GAMES).map(async ([game, cfg]) => {
+        try {
+          const found = await client.roles(cfg.game_biz);
+          if (found.length) roles[game] = found.map(r => [r.nickname, r.game_uid].filter(Boolean).join(" · "));
+        } catch (err) { if (err instanceof CookieExpiredError) invalid = true; }
+      }));
+      if (invalid && !Object.keys(roles).length) return fail("米游社登录状态无效，请重新授权");
+      Object.assign(state, { cookie, account: uid, roles, ticket: "", until: Date.now() + 300000 });
+      await kv.put(key, JSON.stringify(state), { expirationTtl: 300 });
+    }
+    return json({ ok: true, status: "Confirmed", account: state.account, roles: state.roles });
+  }
+  if (action === "save" && state.cookie && state.account) {
+    if (String(input.target || "") !== state.target) return fail("用户已变化，请重新扫码");
+    const games = Array.isArray(input.games) ? input.games.filter((g: unknown) => typeof g === "string" && Object.hasOwn(GAMES, g)) : [];
+    if (!games.length) return fail("请至少选择一个签到游戏");
+    const config = await loadConfig(env);
+    const duplicate = config.users.some(u => u.server !== "os" && u.id !== state.target && u.cookie?.split(";").some(p => /^(account_id|ltuid)(_v2)?=/.test(p.trim()) && p.trim().split("=")[1] === state.account));
+    if (duplicate) return fail("此账号已添加，请编辑已有用户并重新扫码");
+    const patch = { name: String(input.name || "").trim() || "米游社 " + state.account, cookie: state.cookie, games, server: "cn" as const };
+    const user = state.target ? updateUser(config, state.target, patch) : addUser(config, patch);
+    if (!user) return fail("原用户已不存在");
+    await saveConfig(env, config);
+    await kv.delete(key).catch(() => undefined);
+    return json({ ok: true, user: safeUser(user) });
+  }
+  return fail("请先完成扫码授权");
+}
+
 async function handleApi(env: Env, request: Request): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -233,6 +350,10 @@ async function handleApi(env: Env, request: Request): Promise<Response> {
   if (!username) return json({ ok: false, message: "未登录或会话已过期" }, 401);
 
   try {
+    if (path.startsWith("/api/mys-qr/")) {
+      try { return await qrLink(env, request, path.slice("/api/mys-qr/".length)); }
+      catch { return fail("扫码服务暂不可用，请稍后重试或改用手动填写", 502); }
+    }
     if (path === "/api/config" && method === "GET") {
       const config = await loadConfig(env);
       return json(publicConfig(config, await loadLastRun(env)));
