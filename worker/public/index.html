@@ -42,6 +42,20 @@
     .badge.success,.badge.already{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good)}.badge.failed,.badge.cookie_expired{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}.badge.skipped{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}.badge.current{background:color-mix(in srgb,var(--primary) 16%,transparent);color:var(--ink)}
     .day{font-weight:700;margin:16px 0 6px}
     .help h3{margin-top:18px}
+    .linkMethods:not([hidden]){display:flex;gap:4px;background:var(--bg);border-radius:12px;padding:4px;margin:16px 0 12px}
+    .linkMethods button{flex:1;margin:0;background:transparent;color:var(--muted);padding:10px 4px;font-size:13px}
+    .linkMethods button[aria-pressed="true"]{background:var(--card);box-shadow:0 1px 5px #0001;color:var(--primary)}
+    #scanBox{border:1px solid var(--line);border-radius:12px;text-align:center;padding:14px;overflow-wrap:anywhere}
+    #scanPicture{max-width:212px;padding:18px;margin:12px auto 0;background:white;border-radius:10px;line-height:0}
+    #scanPicture svg{width:100%;height:auto;display:block}
+    #scanBox p{margin:10px 0 0;text-align:left}
+    #scanRoles{text-align:left;white-space:pre-line;font-size:13px;margin-top:8px}
+    #scanState{margin-top:8px;font-size:13px;color:var(--muted)}
+    #scanState[data-kind="error"]{color:var(--bad)}
+    #scanState[data-kind="ok"]{color:var(--good)}
+    #userGames{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:4px}
+    #userGames label{margin:4px 0}
+    #userModal button:disabled{opacity:.55;cursor:wait}
   </style>
   <script src="/theme.js?v=2"></script>
 </head>
@@ -175,7 +189,9 @@
   <div id="tab-help" class="tab-content">
     <section class="help">
       <h2>帮助</h2>
-      <h3>1. 获取米游社 Cookie</h3>
+      <h3>1. 绑定游戏账号</h3>
+      <p><b>国服扫码</b>　进入「用户管理」添加用户，点击「米游社扫码登录」。打开米游社 App 扫一扫，在手机上确认登录，核对角色和签到游戏后保存。登录失效时，在「编辑」中重新扫码即可。请勿转发二维码。</p>
+      <h3>手动填写 Cookie</h3>
       <p>电脑浏览器登录 <code>https://www.miyoushe.com/</code> → 按 F12 打开开发者工具 → Network → 刷新页面 → 任意请求的 Request Headers 里复制完整的 <code>Cookie</code> 值（含 <code>account_id</code>/<code>cookie_token</code> 等字段）。粘贴到「用户管理 · 添加用户」，「服务器」选「国服」。</p>
       <p><b>国际服（HoYoLAB）</b>：登录 <code>https://www.hoyolab.com/</code> → F12 → Application（应用）→ Cookies → 复制 <code>ltuid_v2</code>、<code>ltoken_v2</code>（如有 <code>ltmid_v2</code>、<code>account_id_v2</code> 也一并带上）组成完整 Cookie 字符串，添加用户时「服务器」选「国际服」。国际服按账号签到，不区分角色。</p>
       <p class="muted">Cookie 属于登录凭据，切勿发给他人；程序中只保存在你自己的 Cloudflare KV。</p>
@@ -186,12 +202,12 @@
         <tr><td><span class="badge already">already</span></td><td>今天已经签过</td></tr>
         <tr><td><span class="badge skipped">skipped</span></td><td>没有找到对应角色 / 未绑定该游戏</td></tr>
         <tr><td><span class="badge failed">failed</span></td><td>网络、接口变更、验证码或风控导致失败</td></tr>
-        <tr><td><span class="badge cookie_expired">cookie_expired</span></td><td>Cookie 失效，需要重新复制</td></tr>
+        <tr><td><span class="badge cookie_expired">cookie_expired</span></td><td>登录已失效，请编辑用户重新扫码或更新 Cookie</td></tr>
       </table>
       <h3>3. 常见问题</h3>
       <p><b>-10002 未查询到游戏角色</b>：Cookie 不含账号会话字段、已不是最新会话，或该账号未在米游社绑定对应游戏。请在米游社网页重新登录后复制最新 Cookie。</p>
       <p><b>出现验证码 / 风控</b>：请停止自动任务，改用手动签到，不要尝试绕过。</p>
-      <p><b>Cookie 失效</b>：删除旧 Cookie 重新获取。不要在聊天/Issue/第三方网站粘贴 Cookie。</p>
+      <p><b>Cookie 失效</b>：国服可在用户管理中编辑账号并重新扫码。不要在聊天/Issue/第三方网站粘贴 Cookie。</p>
       <h3>4. 推送渠道</h3>
       <p><b>Server酱</b>：填 SendKey；<b>飞书</b>：填机器人 Webhook，若开了签名再填密钥；<b>钉钉</b>：填 access_token 或完整 Webhook，开了关键词安全要填关键词，开了加签填密钥；<b>Telegram</b>：填 Bot Token 与 Chat ID（给 Bot 发一条消息后用 <code>getUpdates</code> 获取）；<b>自定义 Webhook</b>：填 URL，程序会 POST JSON（占位符 <code>{title}</code>、<code>{message}</code>、<code>{event}</code>、<code>{time}</code>）。</p>
       <h3>5. 定时说明</h3>
@@ -211,16 +227,30 @@
       <option value="cn">国服（米游社）</option>
       <option value="os">国际服（HoYoLAB）</option>
     </select>
+    <div id="linkMethods" class="linkMethods" role="group" aria-label="绑定方式">
+      <button id="scanMode" aria-pressed="false" onclick="beginLink()">米游社扫码登录</button>
+      <button id="pasteMode" aria-pressed="true" onclick="manualLink()">手动填写 Cookie</button>
+    </div>
+    <section id="scanBox" hidden>
+      <strong id="scanTitle">使用米游社 App 扫一扫</strong>
+      <div id="scanPicture" hidden></div>
+      <div id="scanState" role="status" aria-live="polite"></div>
+      <div id="scanRoles"></div>
+      <p class="muted">仅扫描你本人在此后台发起的二维码。手机确认后，本人的 Cloudflare KV 会暂存登录凭据 5 分钟，保存后用于自动签到。</p>
+      <button id="retryLink" class="secondary" onclick="beginLink()">刷新二维码</button>
+    </section>
+    <div id="manualBox">
     <label for="userCookie" id="cookieLabel">米游社 Cookie</label><textarea id="userCookie" placeholder="粘贴浏览器请求头中的完整 Cookie"></textarea>
     <div class="row">
       <div style="flex:1"><label for="checkGame">检测游戏</label><select id="checkGame"></select></div>
       <div style="padding-top:22px"><button class="secondary" onclick="checkUserCookie()">检测 Cookie</button></div>
     </div>
     <div id="cookieCheckState" class="status info" style="display:none"></div>
+    </div>
     <label>签到游戏</label><div id="userGames"></div>
     <p class="muted" style="margin-top:12px">签到时间由「全局设置」统一控制，所有账号在同一随机时刻执行。</p>
     <div class="row" style="margin-top:16px">
-      <button onclick="saveUser()">保存</button>
+      <button id="saveAccount" onclick="saveUser()">保存</button>
       <button class="secondary" onclick="closeUserModal()">取消</button>
     </div>
   </div>
@@ -513,9 +543,124 @@ async function logoutOthers() {
 
 // ── 用户编辑 ──────────────────────────────────────────────────────────────────
 
+// The browser only holds a short-lived, session-bound reference. The CN session stays on the Worker.
+let pendingLink = null;
+function linkRequest(action, data) {
+  return api('/api/mys-qr/' + action, { method: 'POST', headers: {
+    'Content-Type': 'application/json', 'X-Checkin-UI': 'account-link'
+  }, body: JSON.stringify(data) });
+}
+function discardLink() {
+  const old = pendingLink;
+  pendingLink = null;
+  if (old) {
+    clearTimeout(old.timer);
+    if (old.id && !old.saved) linkRequest('cancel', { id: old.id }).catch(() => {});
+  }
+  $('scanPicture').replaceChildren();
+  $('scanPicture').hidden = true;
+  $('scanRoles').textContent = '';
+}
+function setMethod(scan) {
+  $('linkMethods').hidden = currentServer() !== 'cn';
+  $('manualBox').hidden = scan;
+  $('scanBox').hidden = !scan;
+  $('scanMode').setAttribute('aria-pressed', String(scan));
+  $('pasteMode').setAttribute('aria-pressed', String(!scan));
+  $('scanMode').textContent = $('editUserId').value ? '重新扫码授权' : '米游社扫码登录';
+  $('saveAccount').disabled = scan;
+  $('cookieCheckState').style.display = 'none';
+}
+function manualLink() { discardLink(); setMethod(false); }
+function linkStatus(title, message, kind) {
+  $('scanTitle').textContent = title;
+  $('scanState').textContent = message;
+  $('scanState').dataset.kind = kind || '';
+}
+function linkFailed(link, e) {
+  if (pendingLink !== link) return;
+  discardLink();
+  $('saveAccount').disabled = true;
+  $('retryLink').hidden = false;
+  $('retryLink').textContent = '重新生成二维码';
+  linkStatus('暂未绑定账号', e.message || '授权已结束，请重试', 'error');
+}
+async function beginLink() {
+  if (currentServer() !== 'cn') return;
+  discardLink();
+  setMethod(true);
+  const link = pendingLink = { target: $('editUserId').value };
+  $('retryLink').hidden = true;
+  linkStatus('正在生成二维码', '请打开手机上的米游社 App');
+  try {
+    if (window.self !== window.top) throw Error('请在独立窗口打开自己的签到后台');
+    const data = await linkRequest('start', { target: link.target });
+    if (pendingLink !== link) {
+      linkRequest('cancel', { id: data.id }).catch(() => {});
+      return;
+    }
+    link.id = data.id;
+    link.deadline = Date.now() + data.ttl;
+    const image = new DOMParser().parseFromString(data.svg, 'image/svg+xml').documentElement;
+    if (image.localName !== 'svg') throw Error('二维码生成失败，请刷新');
+    image.setAttribute('role', 'img');
+    image.setAttribute('aria-label', '米游社登录二维码');
+    $('scanPicture').replaceChildren(document.importNode(image, true));
+    $('scanPicture').hidden = false;
+    $('retryLink').hidden = false;
+    $('retryLink').textContent = '刷新二维码';
+    linkStatus('使用米游社 App 扫一扫', '等待扫码，请勿转发二维码');
+    link.timer = setTimeout(() => pollLink(link), 2300);
+  } catch (e) { linkFailed(link, e); }
+}
+async function pollLink(link) {
+  if (pendingLink !== link) return;
+  try {
+    if (Date.now() >= link.deadline) throw Error('二维码已过期，请刷新后重试');
+    const data = await linkRequest('poll', { id: link.id });
+    if (pendingLink !== link) return;
+    if (data.status === 'Confirmed') {
+      link.ready = true;
+      const games = Object.keys(data.roles || {});
+      const names = globalConfig.games_available || {};
+      $('scanPicture').replaceChildren();
+      $('scanPicture').hidden = true;
+      $('scanRoles').textContent = games.map(key => (names[key] || key) + '  ' + data.roles[key].join('、')).join('\n');
+      if (!link.target && games.length) renderUserGames(games, 'cn');
+      if (!$('userName').value.trim()) $('userName').placeholder = '米游社 ' + data.account;
+      linkStatus('已授权 · 米游社 ' + data.account, games.length ? '请核对角色和签到游戏，在 5 分钟内保存。' : '未检测到角色，请核对账号并手动勾选游戏。', 'ok');
+      $('saveAccount').disabled = false;
+      $('retryLink').textContent = '换一个账号';
+      link.timer = setTimeout(() => linkFailed(link, Error('保存超时，请重新扫码')), 300000);
+      return;
+    }
+    if (data.status === 'Scanned') {
+      $('scanPicture').hidden = true;
+      linkStatus('扫码成功', '请在米游社 App 上确认登录');
+    } else if (data.status !== 'Created') throw Error('二维码失效，请重试');
+    link.timer = setTimeout(() => pollLink(link), 2500);
+  } catch (e) { linkFailed(link, e); }
+}
+async function saveLinkedAccount(games) {
+  const link = pendingLink;
+  if (!link || !link.ready) return alert('请先扫码并确认登录');
+  if (!games.length) return alert('请至少选择一个签到游戏');
+  const controls = [...$('userModal').querySelectorAll('button,select,input')];
+  controls.forEach(el => el.disabled = true);
+  try {
+    await linkRequest('save', { id: link.id, target: link.target, games, name: $('userName').value.trim() });
+    link.saved = true;
+    closeUserModal();
+    await load();
+  } catch (e) { alert(e.message); }
+  finally { controls.forEach(el => el.disabled = false); }
+}
+
 function currentServer() { return $('userServer').value === 'os' ? 'os' : 'cn'; }
 
 function applyServerLabels() {
+  manualLink();
+  $('userName').placeholder = '如：我的账号';
   const server = currentServer();
   $('cookieLabel').textContent = server === 'os' ? 'HoYoLAB Cookie' : '米游社 Cookie';
   $('userCookie').placeholder = server === 'os'
@@ -559,7 +704,7 @@ function showEditUser(id) {
   $('userModal').classList.add('active');
 }
 
-function closeUserModal() { $('userModal').classList.remove('active'); }
+function closeUserModal() { discardLink(); $('userCookie').value = ''; $('userModal').classList.remove('active'); }
 
 function renderUserGames(selected, server) {
   server = server || currentServer();
@@ -572,6 +717,7 @@ function renderUserGames(selected, server) {
 async function saveUser() {
   const id = $('editUserId').value;
   const games = [...document.querySelectorAll('[data-user-game]:checked')].map(x => x.dataset.userGame);
+  if (!$('scanBox').hidden) return saveLinkedAccount(games);
   const data = { name: $('userName').value.trim() || '未命名用户', cookie: $('userCookie').value.trim(), games, server: currentServer() };
   try {
     if (id) {
