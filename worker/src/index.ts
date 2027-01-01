@@ -228,14 +228,20 @@ class LinkError extends Error {}
 async function passportQr(device: string, ticket?: string) {
   const action = ticket ? "queryQRLoginStatus" : "createQRLogin";
   const result = await fetch("https://passport-api.miyoushe.com/account/ma-cn-passport/web/" + action, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
     headers: {
       "Content-Type": "application/json", Accept: "application/json",
       "x-rpc-app_id": "bll8iq97cem8", "x-rpc-device_id": device,
       "x-rpc-client_type": "4",
     },
     body: JSON.stringify(ticket ? { ticket } : {}),
-  }).catch(() => { throw new LinkError("无法连接米游社登录服务，请稍后再试"); });
+  }).catch((error: unknown) => {
+    const note = error instanceof Error ? error.message : "";
+    const reason = /timeout|timed out|abort/i.test(note) ? "请求超时" : /dns|resolve/i.test(note) ? "域名解析失败" : /tls|ssl|certificate/i.test(note) ? "安全连接失败" : /redirect/i.test(note) ? "重定向异常" : "网络连接失败";
+    throw new LinkError("米游社登录服务" + reason + "，请稍后再试");
+  });
+  // Manual mode works with older Workers compatibility dates. Never forward login requests.
+  if (result.status >= 300 && result.status < 400) throw new LinkError("登录服务地址已变更，已停止跳转");
   if (!result.ok) throw new LinkError("米游社登录服务返回 HTTP " + result.status);
   const payload = await result.json<{ retcode: number; data?: { url?: string; ticket?: string; status?: string } }>().catch(() => { throw new LinkError("米游社返回格式异常，请稍后再试"); });
   return { result, code: payload.retcode, data: payload.data };
